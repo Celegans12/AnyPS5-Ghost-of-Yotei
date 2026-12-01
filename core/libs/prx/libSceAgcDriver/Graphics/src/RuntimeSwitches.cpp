@@ -105,6 +105,13 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_TEXTURE_KEEP",
     "APS5_TEXTURE_SHARE_BY_USE",
     "APS5_STAGING_DIFF_HANDOVER",
+    "APS5_NO_DEFER_STORES",
+    "APS5_DEFER_UNWATCHED",
+    "APS5_DEFER_OVER_COMPLETIONS",
+    "APS5_DEFER_OVER_LANE",
+    "APS5_NO_DEFER_KEEP_WRITER",
+    "APS5_DEFER_OVER_LEASES",
+    "APS5_NO_LEASE_GUARD",
 };
 
 struct Refusal {
