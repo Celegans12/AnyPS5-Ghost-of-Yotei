@@ -20,6 +20,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <mutex>
 #include <span>
@@ -57,6 +58,8 @@ public:
         added.leaseWaits = now.leaseWaits - before.leaseWaits;
         added.leaseStamped = now.leaseStamped - before.leaseStamped;
         added.keptForWriter = now.keptForWriter - before.keptForWriter;
+        added.keepChecked = now.keepChecked - before.keepChecked;
+        added.keepDisagreed = now.keepDisagreed - before.keepDisagreed;
         added.leaseSkipped = now.leaseSkipped - before.leaseSkipped;
         added.leaseSampled = now.leaseSampled - before.leaseSampled;
         added.leaseGuardTripped = now.leaseGuardTripped;
@@ -216,8 +219,11 @@ void RunWriterInsideLayer(AgcDriver::VulkanDevice& device, const GuestBlock& gue
         // Recorded behind the fill, which is still in the open batch: the flush did not wait for it, and the block
         // the fill wrote went to the fill without a compare of its unfinished bytes.
         Require(added.deferred == 1u, what + "the flush was not GPU-ordered");
-        Require(OpenBatchWrites(fill, 16u), what + "the GPU-ordered flush waited for the fill");
+        // APS5_VERIFY_DEFER_KEEP_WRITER waits for the fill after the decision and checks it against the old compare.
+        const bool verified = std::getenv("APS5_VERIFY_DEFER_KEEP_WRITER") != nullptr;
+        Require(verified || OpenBatchWrites(fill, 16u), what + "the GPU-ordered flush waited for the fill");
         Require(probe || added.keptForWriter >= 1u, what + "the block the unfinished fill writes was not left to the fill");
+        Require(!verified || probe || (added.keepChecked == added.keptForWriter && added.keepDisagreed == 0u), what + "the keep-writer check did not confirm every block left to the fill");
     } else {
         Require(added.deferred == 0u, what + "a flush that waits was GPU-ordered");
     }
@@ -226,6 +232,24 @@ void RunWriterInsideLayer(AgcDriver::VulkanDevice& device, const GuestBlock& gue
         std::printf("%sword at the fill: 0x%08x (%s), %llu blocks left to the writer\n", what.c_str(), words[OverwrittenDword], words[OverwrittenDword] == Filled ? "the fill" : "older image texels over the fill", static_cast<unsigned long long>(added.keptForWriter));
         return;
     }
+    Require(words[OverwrittenDword] == Filled, what + "the pending image's store put its older texels over a newer fill");
+    Require(words[FarDword] == Stored, what + "the pending image's texel away from the newer fill was not stored");
+}
+
+void RunUnwatched(AgcDriver::VulkanDevice& device, const GuestBlock& guest, std::size_t offset) {
+    const std::string what = "storage flush ordering, stored range outside the write watch: ";
+    const auto* words = guest.Words() + offset / 4u;
+    const auto image = StoreImage(device, guest, offset);
+    const auto fill = image + OverwrittenDword * 4u;
+    Fill(device, fill, 16u, what);
+    const OrderCounts counts;
+    Require(AgcDriver::Graphics::StorageTexture::FlushPending(image, ImageBytes, nullptr, Ordered), what + "the image store left no results pending");
+    const auto added = counts.Added();
+    if (GpuOrdered(Ordered) && !RuntimeSwitches::Set(RuntimeSwitch::DeferUnwatched)) {
+        Require(added.unwatched == 1u && added.deferred == 0u, what + "the flush was not kept waiting by the write-watch condition");
+        Require(!OpenBatchWrites(fill, 16u), what + "the flush that keeps the writer wait did not finish the fill");
+    }
+    device.WaitIdle();
     Require(words[OverwrittenDword] == Filled, what + "the pending image's store put its older texels over a newer fill");
     Require(words[FarDword] == Stored, what + "the pending image's texel away from the newer fill was not stored");
 }
@@ -278,6 +302,10 @@ int main(int argc, char** argv) {
         const bool probe = argc > 1 && std::string_view(argv[1]) == "--probe";
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        // The cases below set the lease switches themselves; an APS5_DEFER_OVER_LEASES or APS5_NO_LEASE_GUARD in the
+        // process environment would make the first lease-covered flush the guard's sample before the case that expects it.
+        RuntimeSwitches::Assign(RuntimeSwitch::DeferOverLeases, false);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoLeaseGuard, false);
         const bool watched = AgcDriver::GuestMemory::WriteWatched();
         GuestBlock guest(watched);
         GuestBlock ordered(watched);
@@ -300,6 +328,14 @@ int main(int argc, char** argv) {
             Run(*device, block, BlockBytes / 2u, false, "writer in the open batch", reason);
             RunWriterOutsideLayers(*device, block, BlockBytes / 4u, reason);
             RunWriterInsideLayer(*device, block, 3u * BlockBytes / 4u, reason);
+        }
+        // A stored range outside the write watch keeps the writer wait (GpuOrderRefused, unwatched).
+        if (!watched) {
+            std::puts("guest memory has no write watch: the unwatched-range case is skipped");
+        } else {
+            GuestBlock unwatched(false);
+            if (AgcDriver::GuestMemory::Watched(unwatched.Address(), BlockBytes)) std::puts("guest blocks are always write-watched here: the unwatched-range case is skipped");
+            else RunUnwatched(*device, unwatched, BlockBytes / 2u);
         }
         // The opt-in: the first lease-covered flush is the guard's sample, waits, and trips the guard.
         RuntimeSwitches::Assign(RuntimeSwitch::DeferOverLeases, true);

@@ -316,6 +316,10 @@ public:
         std::uint64_t leaseWaits = 0;
         std::uint64_t leaseStamped = 0;
         std::uint64_t keptForWriter = 0;
+        // APS5_VERIFY_DEFER_KEEP_WRITER: kept blocks checked after waiting for their writer, and those the compare
+        // would have stored instead.
+        std::uint64_t keepChecked = 0;
+        std::uint64_t keepDisagreed = 0;
         // Flushes over a pending lease that skipped its wait, those the lease guard sampled (they wait), and whether
         // a sampled wait stamped the stored blocks (then every later flush waits for leases).
         std::uint64_t leaseSkipped = 0;

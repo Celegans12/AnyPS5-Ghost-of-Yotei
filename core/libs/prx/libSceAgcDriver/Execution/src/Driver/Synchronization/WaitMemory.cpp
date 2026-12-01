@@ -413,6 +413,9 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                              static_cast<unsigned long long>(clobber.label), clobber.labelValue, clobber.labelQueue, static_cast<unsigned long long>(clobber.begin), static_cast<unsigned long long>(clobber.end - clobber.begin), clobber.afterMs,
                              static_cast<unsigned long long>(clobber.note), static_cast<unsigned long long>(clobber.program), clobber.opcode, clobber.queue, clobber.reason != nullptr ? clobber.reason : "none");
             }
+            if (Graphics::Recorder::LabelClobberTraced()) {
+                if (const auto skipped = Graphics::Recorder::LabelClobbersSkipped(); skipped != 0) std::fprintf(stderr, "[gpu]   label clobber: %llu label dwords under large writes were not noted (each write notes its 8 most recent labels)\n", static_cast<unsigned long long>(skipped));
+            }
             context.Print(stderr, "[gpu]   preceding packet %s\n");
         }
     }

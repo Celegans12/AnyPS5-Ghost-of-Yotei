@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -140,8 +141,9 @@ std::atomic<std::uint64_t> deferredRefreshFlushes{0};
 // on the GPU instead of waiting for that writer on the CPU, when every flushed image stores into a host import (the
 // condition of the refresh deferral). Each write-back notes its range as a pending write, so a CPU reader still waits
 // for it in the flush hook, and the label of a label/interrupt read-back is written on the GPU after the write-back
-// (WriteLabelOnGpu), so a title polling it still sees the data. "storage refresh" joins only under
-// APS5_DEFER_REFRESH_FLUSH. The writer wait still runs when (each runtime switch drops its condition, for the A/B):
+// (WriteLabelOnGpu), so a title polling it still sees the data. A storage refresh is not one of them: under
+// APS5_DEFER_REFRESH_FLUSH it keeps its own deferral, without these conditions or a lease wait. The writer wait still
+// runs when (each runtime switch drops its condition, for the A/B):
 // - a stored range lies outside the write watch: the keep-blocks compare there reads guest bytes the writer has not
 //   written yet (APS5_DEFER_UNWATCHED);
 // - a copied writer, a completion label or a completion store overlaps a stored range: its CPU store at its batch's
@@ -157,7 +159,7 @@ std::atomic<std::uint64_t> deferredRefreshFlushes{0};
 // ([defer] line). APS5_NO_LEASE_GUARD samples nothing. In a deferred write-back, a 64 KiB block written since its layer's generation
 // that an unfinished batch writes is left to that writer without comparing its guest bytes (writeBackLayers;
 // APS5_NO_DEFER_KEEP_WRITER compares as before). APS5_NO_DEFER_STORES waits as before, with the refresh deferral alone.
-constexpr std::array<const char*, 7> GpuOrderedReasons{"readback before label", "readback before interrupt", "depth plane store", "storage image creation", "imported buffer region", "written buffer range", "storage refresh"};
+constexpr std::array<const char*, 6> GpuOrderedReasons{"readback before label", "readback before interrupt", "depth plane store", "storage image creation", "imported buffer region", "written buffer range"};
 // Cumulative (each report keeps its own last values): deferred flushes by reason, refusals by condition, lease
 // waits kept and those whose completions stamped the stored blocks (a stamp there can change the keep-blocks
 // decision; a wait that stamps nothing decided nothing), blocks left to an unfinished writer.
@@ -165,6 +167,14 @@ std::array<std::atomic<std::uint64_t>, GpuOrderedReasons.size()> gpuOrderedFlush
 enum class GpuOrderRefusal : std::size_t { Unwatched, Completion, Lane, Count };
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(GpuOrderRefusal::Count)> gpuOrderRefusals{};
 std::atomic<std::uint64_t> gpuOrderLeaseWaits{0}, gpuOrderLeaseStamped{0}, gpuOrderKeptForWriter{0};
+// APS5_VERIFY_DEFER_KEEP_WRITER: blocks left to a pending writer that the check waited for, and those where the
+// compare of the finished bytes would have stored the texels instead (the writer left the baseline bytes).
+std::atomic<std::uint64_t> gpuOrderKeepChecked{0}, gpuOrderKeepDisagreed{0};
+
+bool KeepWriterVerified() {
+    static const bool verified = std::getenv("APS5_VERIFY_DEFER_KEEP_WRITER") != nullptr;
+    return verified;
+}
 // Flushes over a pending lease that skipped its wait, those the guard sampled, and whether a sampled wait stamped.
 std::atomic<std::uint64_t> gpuOrderLeaseSkipped{0}, gpuOrderLeaseSampled{0}, gpuOrderLeaseCovered{0};
 std::atomic<bool> leaseGuardTripped{false};
@@ -172,7 +182,15 @@ std::atomic<bool> leaseGuardTripped{false};
 std::uint64_t LeaseSampleInterval() {
     static const std::uint64_t interval = [] {
         const char* text = std::getenv("APS5_DEFER_LEASE_SAMPLE");
-        return text != nullptr ? static_cast<std::uint64_t>(std::strtoull(text, nullptr, 10)) : std::uint64_t{16};
+        if (text == nullptr) return std::uint64_t{16};
+        char* end = nullptr;
+        errno = 0;
+        const auto value = std::strtoull(text, &end, 10);
+        if (end == text || *end != '\0' || errno != 0 || text[0] == '-') {
+            std::fprintf(stderr, "[defer] APS5_DEFER_LEASE_SAMPLE=%s is not a decimal count; the lease guard samples every 16th flush\n", text);
+            return std::uint64_t{16};
+        }
+        return static_cast<std::uint64_t>(value);
     }();
     return interval;
 }
@@ -180,11 +198,10 @@ std::uint64_t LeaseSampleInterval() {
 thread_local bool gpuOrderedWriteBack = false;
 
 // The index of `reason` in GpuOrderedReasons, or -1.
-int GpuOrderedReason(const char* reason, bool refresh) {
+int GpuOrderedReason(const char* reason) {
     if (reason == nullptr) return -1;
     for (std::size_t index = 0; index < GpuOrderedReasons.size(); ++index) {
-        if (std::strcmp(reason, GpuOrderedReasons[index]) != 0) continue;
-        return index + 1 == GpuOrderedReasons.size() && !refresh ? -1 : static_cast<int>(index);
+        if (std::strcmp(reason, GpuOrderedReasons[index]) == 0) return static_cast<int>(index);
     }
     return -1;
 }
@@ -372,8 +389,10 @@ void reportStorageTraffic(StorageTraffic& traffic) {
         lastOrdered[index] = total;
     }
     const auto order = StorageTexture::GpuOrderTotals();
-    char kept[256];
-    std::snprintf(kept, sizeof(kept), "; kept waiting: unwatched %llu, completions %llu, lane %llu; lease waits %llu (%llu stamped the stored blocks); blocks left to a pending writer %llu; leases skipped %llu, sampled %llu%s", static_cast<unsigned long long>(order.unwatched - lastOrder.unwatched), static_cast<unsigned long long>(order.completions - lastOrder.completions), static_cast<unsigned long long>(order.lane - lastOrder.lane), static_cast<unsigned long long>(order.leaseWaits - lastOrder.leaseWaits), static_cast<unsigned long long>(order.leaseStamped - lastOrder.leaseStamped), static_cast<unsigned long long>(order.keptForWriter - lastOrder.keptForWriter), static_cast<unsigned long long>(order.leaseSkipped - lastOrder.leaseSkipped), static_cast<unsigned long long>(order.leaseSampled - lastOrder.leaseSampled), order.leaseGuardTripped ? ", lease guard tripped" : "");
+    char verified[96] = "";
+    if (order.keepChecked != lastOrder.keepChecked) std::snprintf(verified, sizeof(verified), "; keep-writer verify %llu checked, %llu would have stored", static_cast<unsigned long long>(order.keepChecked - lastOrder.keepChecked), static_cast<unsigned long long>(order.keepDisagreed - lastOrder.keepDisagreed));
+    char kept[384];
+    std::snprintf(kept, sizeof(kept), "; kept waiting: unwatched %llu, completions %llu, lane %llu; lease waits %llu (%llu stamped the stored blocks); blocks left to a pending writer %llu; leases skipped %llu, sampled %llu%s%s", static_cast<unsigned long long>(order.unwatched - lastOrder.unwatched), static_cast<unsigned long long>(order.completions - lastOrder.completions), static_cast<unsigned long long>(order.lane - lastOrder.lane), static_cast<unsigned long long>(order.leaseWaits - lastOrder.leaseWaits), static_cast<unsigned long long>(order.leaseStamped - lastOrder.leaseStamped), static_cast<unsigned long long>(order.keptForWriter - lastOrder.keptForWriter), static_cast<unsigned long long>(order.leaseSkipped - lastOrder.leaseSkipped), static_cast<unsigned long long>(order.leaseSampled - lastOrder.leaseSampled), order.leaseGuardTripped ? ", lease guard tripped" : "", verified);
     ordered += kept;
     lastOrder = order;
     const auto uploadMiB = take(partialUploadBytes) / 1048576.0, writeBackMiB = take(partialWriteBackBytes) / 1048576.0;
@@ -4978,10 +4997,9 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
     // which takes its own plain deferral (all images stored into imports, no further condition). It is not one of
     // GpuOrderedReasons, so none of their conditions apply to it; every other label read-back is GPU-ordered.
     const bool deferLabel = reason != nullptr && std::strcmp(reason, DeferredLabelReadbackReason) == 0;
-    // The GPU-ordered reasons (see GpuOrderedReasons) under their conditions; APS5_NO_DEFER_STORES leaves the refresh
-    // deferral alone, without them, as before.
-    const int ordered = RuntimeSwitches::Set(RuntimeSwitch::NoDeferStores) ? -1 : GpuOrderedReason(reason, deferRefresh);
-    const bool refreshAlone = ordered < 0 && deferRefresh && reason != nullptr && std::strcmp(reason, "storage refresh") == 0;
+    // The GPU-ordered reasons (see GpuOrderedReasons) under their conditions; the refresh deferral stays as before.
+    const int ordered = RuntimeSwitches::Set(RuntimeSwitch::NoDeferStores) ? -1 : GpuOrderedReason(reason);
+    const bool refreshAlone = deferRefresh && reason != nullptr && std::strcmp(reason, "storage refresh") == 0;
     bool deferWriter = false;
     bool leaseWait = false;
     bool leaseSample = false;
@@ -5405,6 +5423,8 @@ StorageTexture::GpuOrderCounts StorageTexture::GpuOrderTotals() {
     counts.leaseWaits = gpuOrderLeaseWaits.load(std::memory_order_relaxed);
     counts.leaseStamped = gpuOrderLeaseStamped.load(std::memory_order_relaxed);
     counts.keptForWriter = gpuOrderKeptForWriter.load(std::memory_order_relaxed);
+    counts.keepChecked = gpuOrderKeepChecked.load(std::memory_order_relaxed);
+    counts.keepDisagreed = gpuOrderKeepDisagreed.load(std::memory_order_relaxed);
     counts.leaseSkipped = gpuOrderLeaseSkipped.load(std::memory_order_relaxed);
     counts.leaseSampled = gpuOrderLeaseSampled.load(std::memory_order_relaxed);
     counts.leaseGuardTripped = leaseGuardTripped.load(std::memory_order_relaxed);
@@ -6886,6 +6906,14 @@ void StorageTexture::writeBackLayers(const std::vector<bool>& layers) {
     const auto leftToWriter = [&](std::uint64_t from, std::uint64_t to) {
         if (unfinishedWriters == nullptr || unfinishedWriters->PendingWriteSettled(from, static_cast<std::size_t>(to - from))) return false;
         gpuOrderKeptForWriter.fetch_add(1, std::memory_order_relaxed);
+        if (KeepWriterVerified()) {
+            // Wait for the writer, then run the compare the write-back would have run: a block whose finished bytes
+            // still equal the baseline would have been stored with the texels, not left to the writer.
+            const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{from, to}}};
+            Recorder::Active()->FinishWritersByLane(range, from, to);
+            gpuOrderKeepChecked.fetch_add(1, std::memory_order_relaxed);
+            if (unchangedSinceBaseline(from, to) && gpuOrderKeepDisagreed.fetch_add(1, std::memory_order_relaxed) < 16) std::fprintf(stderr, "[defer] keep-writer verify: block 0x%llx+0x%llx (%s) was left to its writer, which left the baseline bytes; the compare would have stored the texels\n", static_cast<unsigned long long>(from), static_cast<unsigned long long>(to - from), flushReason != nullptr ? flushReason : "-");
+        }
         return true;
     };
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {

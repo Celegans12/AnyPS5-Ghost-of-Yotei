@@ -13024,6 +13024,12 @@ static void labelClobberTests() {
     Recorder::NoteWriteOverLabels(0x1000, 0x1004, 45);
     clobbers = Recorder::LabelClobbers(0x1000, 4);
     Require(clobbers.size() == 1 && clobbers[0].note == 42, "an evicted label was still watched");
+    std::array<std::uint32_t, 1> one{9};
+    for (std::uint64_t dword = 0; dword < 10; ++dword) Recorder::NoteRecentLabel(0x200000 + dword * 4, std::as_bytes(std::span(one)), 0);
+    const auto skippedBefore = Recorder::LabelClobbersSkipped();
+    Recorder::NoteWriteOverLabels(0x200000, 0x200000 + 40, 46);
+    Require(Recorder::LabelClobbersSkipped() == skippedBefore + 2, "a write over ten labels did not count the two it did not note");
+    Require(Recorder::LabelClobbers(0x200000, 8).empty() && Recorder::LabelClobbers(0x200000 + 8, 32).size() == 8, "a write over more labels than it notes did not note the most recent ones");
     std::cout << "label clobber trace tests passed\n";
 }
 

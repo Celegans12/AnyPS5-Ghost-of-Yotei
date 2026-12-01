@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -40,6 +41,8 @@ namespace {
 using AgcDriver::Graphics::DescribeSurface;
 using AgcDriver::Graphics::GuestTextureResource;
 using AgcDriver::Graphics::Recorder;
+using AgcDriver::Graphics::RuntimeSwitch;
+namespace RuntimeSwitches = AgcDriver::Graphics::RuntimeSwitches;
 using AgcDriver::Graphics::StorageTexture;
 using AgcDriver::Graphics::TextureDetiler;
 using AgcDriver::Graphics::TextureDimension;
@@ -158,9 +161,10 @@ private:
 struct Outcome {
     bool returnedWhileGated = false;
     bool stored = false;
+    bool watched = false;
 };
 
-Outcome RunCase(AgcDriver::VulkanDevice& device, bool asyncWriter) {
+Outcome RunCase(AgcDriver::VulkanDevice& device, bool asyncWriter, const char* reason = "flush lane wait test") {
     GuestTextureResource resource{};
     resource.width = Width;
     resource.height = Height;
@@ -187,6 +191,7 @@ Outcome RunCase(AgcDriver::VulkanDevice& device, bool asyncWriter) {
     TextureDetiler detiler(context);
     context.detiler = &detiler;
     Outcome outcome;
+    outcome.watched = AgcDriver::GuestMemory::Watched(resource.baseAddress, guestBytes);
     {
         auto texture = StorageTexture::Create(context, detiler, resource, 0);
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -218,7 +223,7 @@ Outcome RunCase(AgcDriver::VulkanDevice& device, bool asyncWriter) {
         std::thread flusher([&] {
             try {
                 std::lock_guard flusherLock(AgcDriver::GuestMemory::GpuMutex());
-                Require(StorageTexture::FlushPending(resource.baseAddress, guestBytes, nullptr, "flush lane wait test"), "the pending image was not flushed");
+                Require(StorageTexture::FlushPending(resource.baseAddress, guestBytes, nullptr, reason), "the pending image was not flushed");
             } catch (...) {
                 failure = std::current_exception();
             }
@@ -280,6 +285,24 @@ int main() {
         Require(async.stored, "the flush over an async-lane writer did not store the image's cleared texels");
         Require(!async.returnedWhileGated, "a flush returned while the async lane's batch that writes the stored range was still held by a gate");
         std::puts("storage flush lane wait: an async-lane writer over the stored range was still waited for");
+        // A GPU-ordered reason (Texture.cpp GpuOrderedReasons) over the same async-lane writer: the write-back in
+        // lane 0 is not ordered after it, so the flush keeps the writer wait (GpuOrderRefused, lane).
+        const auto before = StorageTexture::GpuOrderTotals();
+        const auto ordered = RunCase(*device, true, "written buffer range");
+        const auto after = StorageTexture::GpuOrderTotals();
+        Require(ordered.stored, "the GPU-ordered flush over an async-lane writer did not store the image's cleared texels");
+        std::printf("storage flush lane wait: GPU-ordered case added deferred %llu, unwatched %llu, completions %llu, lane %llu, returned while gated %d\n", static_cast<unsigned long long>(after.deferred - before.deferred), static_cast<unsigned long long>(after.unwatched - before.unwatched), static_cast<unsigned long long>(after.completions - before.completions), static_cast<unsigned long long>(after.lane - before.lane), ordered.returnedWhileGated ? 1 : 0);
+        if (RuntimeSwitches::Set(RuntimeSwitch::NoDeferStores)) {
+            std::puts("storage flush lane wait: GPU-ordered case run with GPU-ordered write-backs off");
+        } else {
+            // The watch condition is checked first and holds for this test's block on some platforms; with it dropped
+            // (APS5_DEFER_UNWATCHED, the _defer_unwatched run) the lane condition alone must keep the wait.
+            const auto refused = (after.unwatched - before.unwatched) + (after.completions - before.completions) + (after.lane - before.lane);
+            Require(refused == 1u && after.deferred == before.deferred, "a GPU-ordered flush over an async-lane writer was not kept waiting");
+            if (RuntimeSwitches::Set(RuntimeSwitch::DeferUnwatched)) Require(after.lane == before.lane + 1u, "with the watch condition dropped, the lane condition did not keep the GPU-ordered flush waiting");
+            Require(!ordered.returnedWhileGated, "a GPU-ordered flush returned while the async lane's batch that writes the stored range was still held by a gate");
+            std::puts(after.lane != before.lane ? "storage flush lane wait: the lane condition kept a GPU-ordered flush over an async-lane writer waiting" : "storage flush lane wait: the watch condition kept a GPU-ordered flush over an async-lane writer waiting");
+        }
         device.reset();
         std::puts("storage flush lane wait tests passed");
         AgcDriverShutdown_nid_postfix();

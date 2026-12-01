@@ -91,7 +91,9 @@ struct LabelClobberState {
     std::uint64_t serial = 0;
     std::array<Recorder::LabelClobber, 1024> clobbers{};
     std::size_t next = 0;
+    std::uint64_t skipped = 0;
 };
+// A write notes the most recently stored labels under it, up to this many; the rest count as skipped.
 constexpr std::size_t ClobbersPerWrite = 8;
 
 LabelClobberState& labelClobbers() {
@@ -5075,12 +5077,24 @@ void Recorder::NoteWriteOverLabels(std::uint64_t begin, std::uint64_t end, std::
     const auto now = std::chrono::steady_clock::now();
     const auto packet = GuestMemory::CurrentPacket();
     std::lock_guard lock(state.mutex);
-    std::size_t noted = 0;
     // A dword overlaps the range when it starts before the end and ends after the start.
-    for (auto it = state.labels.lower_bound(begin >= 3 ? begin - 3 : 0); it != state.labels.end() && it->first < end && noted < ClobbersPerWrite; ++it, ++noted) {
+    std::vector<decltype(state.labels)::const_iterator> under;
+    for (auto it = state.labels.lower_bound(begin >= 3 ? begin - 3 : 0); it != state.labels.end() && it->first < end; ++it) under.push_back(it);
+    if (under.size() > ClobbersPerWrite) {
+        std::partial_sort(under.begin(), under.begin() + ClobbersPerWrite, under.end(), [](const auto& a, const auto& b) { return a->second.serial > b->second.serial; });
+        state.skipped += under.size() - ClobbersPerWrite;
+        under.resize(ClobbersPerWrite);
+    }
+    for (const auto& it : under) {
         state.clobbers[state.next++ % state.clobbers.size()] = {it->first, it->second.value, it->second.queue, begin, end, note, threadWriteOrigin.program, packet.opcode, packet.queue,
                                                                  StorageTexture::CurrentFlushReason(), std::chrono::duration<double, std::milli>(now - it->second.at).count()};
     }
+}
+
+std::uint64_t Recorder::LabelClobbersSkipped() {
+    auto& state = labelClobbers();
+    std::lock_guard lock(state.mutex);
+    return state.skipped;
 }
 
 std::vector<Recorder::LabelClobber> Recorder::LabelClobbers(std::uint64_t address, std::size_t bytes) {

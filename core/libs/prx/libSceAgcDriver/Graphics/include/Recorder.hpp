@@ -590,6 +590,9 @@ public:
     static void NoteRecentLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t queue);
     static void NoteWriteOverLabels(std::uint64_t begin, std::uint64_t end, std::uint64_t note);
     static std::vector<LabelClobber> LabelClobbers(std::uint64_t address, std::size_t bytes);
+    // Label dwords under a write that noted only its ClobbersPerWrite most recent labels (Recorder.cpp): a timed-out
+    // wait with no clobber line may have lost its writer here when this is not 0.
+    static std::uint64_t LabelClobbersSkipped();
     enum class CheckpointKind : std::uint64_t { Draw = 0x1, CopyIn = 0xf1, CopyBack = 0xf2, DiffCopyBack = 0xf3, BindlessPublish = 0xf4, DmaCopy = 0xf5, GpuCopies = 0xf6, BatchBegin = 0xb0, BatchEnd = 0xb1, AsyncDispatch = 0xb2 };
     static void SetCheckpointFunction(PFN_vkCmdSetCheckpointNV function);
     static bool CheckpointsOn();
